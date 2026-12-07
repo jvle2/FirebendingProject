@@ -1,3 +1,4 @@
+#include <Wire.h>
 #include <DFRobot_LIS2DH12.h>
 
 DFRobot_LIS2DH12 acce(&Wire, 0x18);
@@ -11,9 +12,11 @@ const int OUTPUT_PIN = 13;            // Buzzer / Punch output trigger pin
 const int SOUND_PIN = A0;             // DFR0034 Analog Sound Sensor pin
 
 // --- PUNCH & BUZZER TUNING ---
-const float REST_GRAVITY = 960.0;     // Sensor resting gravity reading in mg
-const float PUNCH_THRESHOLD = 2500.0; // Force above resting gravity needed to trigger
-const unsigned long PULSE_TIME = 50;  // Output pulse duration in ms
+const float REST_GRAVITY = 1000.0;        // Standard 1g in mg (auto-calibrated at startup)
+const float PUNCH_THRESHOLD = 8250.0;     // Force above resting gravity needed to trigger (mg)
+const int REQUIRED_CONSECUTIVE_HITS = 2;  // Must exceed threshold for 2 consecutive reads (filters jitters)
+const unsigned long PULSE_TIME = 50;      // Output pulse duration in ms
+const unsigned long PUNCH_COOLDOWN = 150; // Lockout after pulse ends to prevent rebound double-triggers
 
 const unsigned long BEEP_INTERVAL = 5000; // Beep every 5 seconds in Mode 1
 const unsigned long BEEP_DURATION = 100;  // Buzzer chirp length (100ms)
@@ -21,7 +24,7 @@ const unsigned long BEEP_DURATION = 100;  // Buzzer chirp length (100ms)
 // --- SNAP DSP TUNING (DFR0034) ---
 const int SNAP_HIGH_THRESH = 160;          // Amplitude above baseline to START a sound event
 const int SNAP_LOW_THRESH = 45;            // Amplitude below which sound is considered "silent" again
-const unsigned long MAX_SNAP_WIDTH = 45;   // Max duration (ms) of a snap. Screams/voices exceed this!
+const unsigned long MAX_SNAP_WIDTH = 45;   // Max duration (ms) of a snap. Screams/voices exceed this
 const unsigned long MIN_SNAP_WIDTH = 2;    // Min duration (ms) to filter out electrical glitches
 const unsigned long SNAP_MIN_GAP = 150;    // Min silence between Snap 1 and Snap 2 (ms)
 const unsigned long SNAP_MAX_GAP = 750;    // Max silence between Snap 1 and Snap 2 (ms)
@@ -34,9 +37,14 @@ const unsigned long DEBOUNCE_DELAY = 50;
 
 // Output & Buzzer Timers
 unsigned long pulseStartTime = 0;
+unsigned long lastPunchEndTime = 0;
 bool isFiring = false;
 unsigned long lastBeepTime = 0;
 bool isBeeping = false;
+
+// --- ACCELEROMETER STATE ---
+float calibratedGravity = REST_GRAVITY;
+int consecutiveHits = 0;
 
 // --- DSP ENVELOPE & STATE VARIABLES ---
 float dcBaseline = 512.0;             // Resting DC offset of DFR0034 (~2.5V = ~512)
@@ -65,20 +73,36 @@ void resetOutputsAndTimers() {
   digitalWrite(OUTPUT_PIN, LOW);
   isFiring = false;
   isBeeping = false;
+  consecutiveHits = 0;
   resetSnapDetector();
 }
 
-void calibrateBaseline() {
-  long sum = 0;
+void calibrateSensors() {
+  // 1. Calibrate Audio DC Baseline
+  long soundSum = 0;
   for (int i = 0; i < 100; i++) {
-    sum += analogRead(SOUND_PIN);
+    soundSum += analogRead(SOUND_PIN);
     delay(1);
   }
-  dcBaseline = sum / 100.0;
+  dcBaseline = soundSum / 100.0;
+
+  // 2. Calibrate Resting Gravity
+  float gravSum = 0.0;
+  for (int i = 0; i < 20; i++) {
+    float ax = acce.readAccX();
+    float ay = acce.readAccY();
+    float az = acce.readAccZ();
+    gravSum += sqrt((ax * ax) + (ay * ay) + (az * az));
+    delay(2);
+  }
+  float measuredGrav = gravSum / 20.0;
+  if (measuredGrav > 800.0 && measuredGrav < 1200.0) {
+    calibratedGravity = measuredGrav;
+  }
 }
 
 void setup(void) {
-  Serial.begin(9600); // Faster baud rate so Serial prints don't slow down audio sampling
+  Serial.begin(9600);
   
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   pinMode(RED_LED_PIN, OUTPUT);
@@ -89,16 +113,21 @@ void setup(void) {
   resetOutputsAndTimers();
   updateStatusLEDs();
 
-  calibrateBaseline();
+  Wire.begin();
+  Wire.setClock(400000);
 
   while (!acce.begin()) {
     Serial.println("Initialization failed, check wiring/I2C address");
     delay(1000);
   }
 
-  acce.setRange(DFRobot_LIS2DH12::eLIS2DH12_16g);
+  acce.setRange(DFRobot_LIS2DH12::eLIS2DH12_8g);
   acce.setAcquireRate(DFRobot_LIS2DH12::eLowPower_400Hz);
+
+  calibrateSensors();
   
+  Serial.print("Calibrated Gravity (mg): ");
+  Serial.println(calibratedGravity);
   Serial.println("MODE 0: SAFE (Red LED ON). Press button for Semi-Armed.");
 }
 
@@ -123,7 +152,7 @@ void loop(void) {
         resetOutputsAndTimers();
 
         if (systemMode == 0) {
-          calibrateBaseline(); // Re-center audio baseline upon arming
+          calibrateSensors();
           systemMode = 1;
           lastBeepTime = currentMillis;
           Serial.println("MODE 1: SEMI-ARMED (Blue LED ON) - Snap twice to ARM.");
@@ -148,7 +177,6 @@ void loop(void) {
   // 3. MODE 1: SEMI-ARMED (Buzzer + Envelope DSP)
   // ==========================================
   if (systemMode == 1) {
-    // A. Handle 5-second periodic beep on Pin 13
     if (!isBeeping && (currentMillis - lastBeepTime >= BEEP_INTERVAL)) {
       digitalWrite(OUTPUT_PIN, HIGH);
       isBeeping = true;
@@ -159,55 +187,46 @@ void loop(void) {
       isBeeping = false;
     }
 
-    // B. Self-Masking: Ignore audio while buzzer is firing + 80ms echo tail
     if (isBeeping || (currentMillis - lastBeepTime <= BEEP_DURATION + 80)) {
       resetSnapDetector();
       return;
     }
 
-    // C. High-Speed Audio Envelope Processing
     int raw = analogRead(SOUND_PIN);
 
-    // Slowly track DC bias only when room is quiet
     if (!inSoundEvent) {
       dcBaseline = (0.995 * dcBaseline) + (0.005 * raw);
     }
 
-    // Rectify AC audio wave (measure magnitude away from DC center)
     float magnitude = abs(raw - dcBaseline);
 
-    // Peak Envelope Follower: Instant attack, controlled decay (bridges AC zero-crossings)
     if (magnitude > envelope) {
       envelope = magnitude;
     } else {
-      envelope *= 0.92; // Decays smoothly over ~5-10ms
+      envelope *= 0.92;
     }
 
-    // Expire first snap if user waited too long for second snap
     if (validSnapCount == 1 && !inSoundEvent && (currentMillis - lastValidSnapEnd > SNAP_MAX_GAP)) {
       validSnapCount = 0;
       Serial.println("Snap timeout - reset.");
     }
 
-    // STATE 1: Sound rises above high threshold -> Start tracking event
     if (!inSoundEvent && envelope > SNAP_HIGH_THRESH) {
       inSoundEvent = true;
       eventDisqualified = false;
       eventStartTime = currentMillis;
     }
 
-    // STATE 2: Sound is ongoing -> Check if it lasts too long (Scream/Voice rejection)
     if (inSoundEvent) {
       unsigned long duration = currentMillis - eventStartTime;
 
       if (duration > MAX_SNAP_WIDTH && !eventDisqualified) {
         eventDisqualified = true;
-        validSnapCount = 0; // Wipe any previous snap; this is continuous noise
+        validSnapCount = 0;
         Serial.print("Rejected sustained noise (duration ms): ");
         Serial.println(duration);
       }
 
-      // STATE 3: Sound drops back below low threshold -> Evaluate event
       if (envelope < SNAP_LOW_THRESH) {
         inSoundEvent = false;
 
@@ -230,7 +249,6 @@ void loop(void) {
               resetOutputsAndTimers();
               updateStatusLEDs();
             } else {
-              // Too fast (echo) or too slow -> treat this snap as the new Snap 1
               validSnapCount = 1;
               lastValidSnapEnd = currentMillis;
               Serial.println("Timing off, restarted as Snap 1.");
@@ -243,30 +261,74 @@ void loop(void) {
   }
 
   // ==========================================
-  // 4. MODE 2: ARMED STATE (400Hz Punch Detection)
+  // 4. MODE 2: ARMED STATE (Sustained Impulse Punch Detection)
   // ==========================================
   if (systemMode == 2) {
+    if (isFiring) {
+      if (currentMillis - pulseStartTime >= PULSE_TIME) {
+        digitalWrite(OUTPUT_PIN, LOW);
+        isFiring = false;
+        lastPunchEndTime = currentMillis;
+      }
+      return; 
+    }
+
+    if (currentMillis - lastPunchEndTime < PUNCH_COOLDOWN) {
+      return;
+    }
+
     float ax = acce.readAccX();
     float ay = acce.readAccY();
     float az = acce.readAccZ();
 
-    float totalMag = sqrt((ax * ax) + (ay * ay) + (az * az));
-    float netForce = abs(totalMag - REST_GRAVITY);
-
-    if (netForce > PUNCH_THRESHOLD) {
-      if (!isFiring) {
-        Serial.print("PUNCH! mg: ");
-        Serial.println(netForce);
-      }
-      
-      digitalWrite(OUTPUT_PIN, HIGH);
-      pulseStartTime = currentMillis;
-      isFiring = true;
+    // Ignore corrupted I2C spikes outside ±8.5g
+    if (abs(ax) > 8500.0 || abs(ay) > 8500.0 || abs(az) > 8500.0) {
+      return;
     }
 
-    if (isFiring && (currentMillis - pulseStartTime >= PULSE_TIME)) {
-      digitalWrite(OUTPUT_PIN, LOW);
-      isFiring = false;
+    float totalMag = sqrt((ax * ax) + (ay * ay) + (az * az));
+    float netForce = abs(totalMag - calibratedGravity);
+
+    // Track how long acceleration stays above PUNCH_THRESHOLD
+    static unsigned long punchStartTime = 0;
+    static bool trackingPunch = false;
+    static float peakPunchForce = 0.0;
+    const unsigned long MIN_PUNCH_DURATION_MS = 25; // Jitters last <10ms; real punches last 25-60ms+
+
+    if (netForce > PUNCH_THRESHOLD) {
+      if (!trackingPunch) {
+        trackingPunch = true;
+        punchStartTime = currentMillis;
+        peakPunchForce = netForce;
+      } else if (netForce > peakPunchForce) {
+        peakPunchForce = netForce;
+      }
+
+      // Trigger once sustained acceleration lasts at least 25ms
+      if (currentMillis - punchStartTime >= MIN_PUNCH_DURATION_MS) {
+        Serial.print("REAL PUNCH! Peak Net mg: ");
+        Serial.print(peakPunchForce);
+        Serial.print(" | Duration ms: ");
+        Serial.println(currentMillis - punchStartTime);
+
+        digitalWrite(OUTPUT_PIN, HIGH);
+        pulseStartTime = currentMillis;
+        isFiring = true;
+        trackingPunch = false;
+        peakPunchForce = 0.0;
+      }
+    } else {
+      // Optional debug: Uncomment the lines below to see rejected jitters & their durations!
+      /*
+      if (trackingPunch && (currentMillis - punchStartTime >= 2)) {
+        Serial.print("Rejected jitter -> Peak mg: ");
+        Serial.print(peakPunchForce);
+        Serial.print(" | Duration ms: ");
+        Serial.println(currentMillis - punchStartTime);
+      }
+      */
+      trackingPunch = false;
+      peakPunchForce = 0.0;
     }
   }
 }
